@@ -509,6 +509,55 @@ div:has(> .wfg-sidebar-root) {
   font-weight: 600;
 }
 
+.wfg-branch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  margin-bottom: 4px;
+  background: #1b1b22;
+  border: 1px solid #2d2d38;
+  border-radius: 5px;
+  font-size: 11px;
+}
+
+.wfg-branch-select {
+  flex: 1;
+  min-width: 0;
+  background: #141417;
+  color: #e4e4e7;
+  border: 1px solid #3f3f46;
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 11px;
+  outline: none;
+  cursor: pointer;
+}
+
+.wfg-branch-tag {
+  padding: 0 5px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+
+.wfg-graph-rail {
+  flex-shrink: 0;
+  display: flex;
+  align-items: stretch;
+  align-self: stretch;
+  margin: -6px 4px -6px -4px;
+}
+
+.wfg-graph-rail svg {
+  display: block;
+  height: 100%;
+  min-height: 44px;
+  overflow: visible;
+}
+
 .wfg-history-actions {
   display: flex;
   align-items: center;

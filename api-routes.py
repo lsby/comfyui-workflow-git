@@ -33,13 +33,21 @@ def register_api_routes(app: web.Application, version_service, config_manager):
             file_name = (data.get("filename") or data.get("file_name") or "workflow.json").strip()
             workflow_data = data.get("data") if data.get("data") is not None else data.get("workflow", {})
             message = data.get("message", "").strip()
+            parent_id = data.get("parent_id")
+            branch = data.get("branch")
 
             if isinstance(workflow_data, dict):
                 workflow_json_str = json.dumps(workflow_data, indent=2, ensure_ascii=False)
             else:
                 workflow_json_str = str(workflow_data)
 
-            res = version_service.save_version(file_name, workflow_json_str, message)
+            res = version_service.save_version(
+                file_name,
+                workflow_json_str,
+                message,
+                parent_id=parent_id,
+                branch=branch,
+            )
             return web.json_response(res)
         except Exception as e:
             return web.json_response({"success": False, "error": str(e)}, status=500)

@@ -80,8 +80,9 @@ let currentBaseHash = null; // Currently loaded / active version hash for curren
 let cleanBaselineHash = null;
 let isDirty = false;
 let historyList = [];
-let historyPage = 1;
-const historyPageSize = 5;
+let historyVisibleCount = 15;
+const historyBatchSize = 15;
+let activeBranchFilter = "ALL";
 let mountedPanel = null;
 let dirtyCheckTimer = null;
 
@@ -274,7 +275,7 @@ function buildFileTree(items, query = "") {
 async function fetchHistory(filename) {
   if (!filename) {
     historyList = [];
-    historyPage = 1;
+    historyVisibleCount = historyBatchSize;
     updateHistoryUI();
     return;
   }
@@ -283,7 +284,7 @@ async function fetchHistory(filename) {
     const data = await resp.json();
     if (data.success) {
       historyList = data.history || [];
-      historyPage = 1;
+      historyVisibleCount = historyBatchSize;
       if (!currentBaseHash || !historyList.some(h => {
         const hHash = h.short_hash || h.id || h.hash || "";
         return hHash && (hHash === currentBaseHash || hHash.startsWith(currentBaseHash) || currentBaseHash.startsWith(hHash));
@@ -707,6 +708,7 @@ async function commitActiveWorkflow(message) {
     filename: currentActiveWorkflow,
     file_name: currentActiveWorkflow,
     message: msg,
+    parent_id: currentBaseHash || null,
     data: cleanGraph,
     workflow: cleanGraph
   };
@@ -844,6 +846,16 @@ async function revertCurrentWorkflow() {
 async function deleteVersion(hash) {
   if (!currentActiveWorkflow) return;
   if (!confirm(`确定要删除版本 #${hash.slice(0, 7)} 吗？`)) return;
+  const activeBase = currentBaseHash || (historyList[0] ? (historyList[0].short_hash || historyList[0].id || historyList[0].hash || "") : "");
+  const isDeletingActiveBase = Boolean(
+    hash && activeBase && (hash === activeBase || hash.startsWith(activeBase) || activeBase.startsWith(hash))
+  );
+  const deletedItem = historyList.find((h) => {
+    const hId = h.short_hash || h.id || h.hash || "";
+    return hId === hash || hId.startsWith(hash) || hash.startsWith(hId);
+  });
+  const preferredFallbackHash = deletedItem?.parent_id || "";
+
   try {
     const resp = await fetch("/workflow-git/delete-version", {
       method: "POST",
@@ -859,7 +871,22 @@ async function deleteVersion(hash) {
     const result = await resp.json();
     if (result.success) {
       showToast(`已删除版本: #${hash.slice(0, 7)}`);
+      if (isDeletingActiveBase) {
+        currentBaseHash = null;
+      }
       await fetchHistory(currentActiveWorkflow);
+
+      if (isDeletingActiveBase && historyList.length > 0) {
+        const targetItem =
+          (preferredFallbackHash && historyList.find((h) => (h.short_hash || h.id || h.hash) === preferredFallbackHash)) ||
+          historyList[0];
+        const nextHash = targetItem ? (targetItem.short_hash || targetItem.id || targetItem.hash || "") : "";
+        if (nextHash) {
+          await restoreVersion(nextHash);
+          return;
+        }
+      }
+
       updateActiveCardUI();
       performDirtyCheck();
     } else {
@@ -934,79 +961,244 @@ function updateActiveCardUI() {
   updateHistoryUI();
 }
 
+const BRANCH_COLORS = ["#38bdf8", "#4ade80", "#c084fc", "#fbbf24", "#f472b6", "#2dd4bf"];
+
+function buildBranchGraphMeta(allItems) {
+  const branches = [];
+  allItems.forEach((it) => {
+    const br = it.branch || "main";
+    if (!branches.includes(br)) branches.push(br);
+  });
+  branches.sort((a, b) => (a === "main" ? -1 : b === "main" ? 1 : a.localeCompare(b)));
+  return { branches };
+}
+
+function allocEmptyLane(activeLanes, preferred) {
+  if (preferred !== undefined && activeLanes[preferred] === null) return preferred;
+  const idx = activeLanes.findIndex((id) => id === null);
+  if (idx >= 0) return idx;
+  activeLanes.push(null);
+  return activeLanes.length - 1;
+}
+
+// Ported from nexa-proto prototype-version-graph.ts for exact lane continuity across rows
+function computeCommitGraphLayout(items) {
+  const activeLanes = [];
+  const rows = [];
+  let laneCount = 1;
+
+  for (const ver of items) {
+    const verHash = ver.short_hash || ver.id || ver.hash || "";
+    const incomingLanes = [];
+    activeLanes.forEach((waitingId, idx) => {
+      if (waitingId === verHash) incomingLanes.push(idx);
+    });
+
+    const nodeLane = incomingLanes[0] !== undefined ? incomingLanes[0] : allocEmptyLane(activeLanes);
+    const passThroughLanes = [];
+    activeLanes.forEach((waitingId, idx) => {
+      if (waitingId !== null && !incomingLanes.includes(idx)) {
+        passThroughLanes.push(idx);
+      }
+    });
+
+    for (const l of incomingLanes) {
+      activeLanes[l] = null;
+    }
+
+    const parentIds = ver.parent_id ? [ver.parent_id] : [];
+    const parentLanes = [];
+    parentIds.forEach((pid, pIdx) => {
+      const existingLane = activeLanes.findIndex((waitingId) => waitingId === pid);
+      const pLane = existingLane >= 0 ? existingLane : allocEmptyLane(activeLanes, pIdx === 0 ? nodeLane : undefined);
+      activeLanes[pLane] = pid;
+      parentLanes.push(pLane);
+    });
+
+    laneCount = Math.max(laneCount, activeLanes.length, nodeLane + 1);
+    rows.push({ ver, nodeLane, incomingLanes, parentLanes, passThroughLanes });
+  }
+
+  return { rows, laneCount };
+}
+
+function getLaneX(lane) {
+  return 8 + lane * 14;
+}
+
+function renderGraphRailSvg(graphRow, laneCount, isBase) {
+  const height = 46;
+  const nodeY = 23;
+  const nodeX = getLaneX(graphRow.nodeLane);
+  const width = laneCount * 14 + 6;
+  const parts = [];
+
+  for (const lane of graphRow.passThroughLanes) {
+    const x = getLaneX(lane);
+    const color = BRANCH_COLORS[lane % BRANCH_COLORS.length];
+    parts.push(`<path d="M ${x} 0 L ${x} ${height}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" opacity="0.7" />`);
+  }
+
+  for (const srcLane of graphRow.incomingLanes) {
+    const srcX = getLaneX(srcLane);
+    const color = BRANCH_COLORS[srcLane % BRANCH_COLORS.length];
+    parts.push(`<path d="M ${srcX} 0 C ${srcX} 12, ${nodeX} 12, ${nodeX} ${nodeY}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" />`);
+  }
+
+  for (const pLane of graphRow.parentLanes) {
+    const pX = getLaneX(pLane);
+    const color = BRANCH_COLORS[pLane % BRANCH_COLORS.length];
+    parts.push(`<path d="M ${nodeX} ${nodeY} C ${nodeX} 35, ${pX} 35, ${pX} ${height}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" />`);
+  }
+
+  const nodeColor = BRANCH_COLORS[graphRow.nodeLane % BRANCH_COLORS.length];
+  const r = isBase ? 5 : 4;
+  const sw = isBase ? 2.6 : 2;
+  parts.push(`<circle cx="${nodeX}" cy="${nodeY}" r="${r}" fill="#141417" stroke="${nodeColor}" stroke-width="${sw}" />`);
+
+  return `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" preserveAspectRatio="none">${parts.join("")}</svg>`;
+}
+
+function buildHistoryItemEl(ver, absIdx, branches, graphLayout, activeBaseHash) {
+  const verHash = ver.short_hash || ver.id || ver.hash || "";
+  const isBase = Boolean(verHash && activeBaseHash && (verHash === activeBaseHash || verHash.startsWith(activeBaseHash) || activeBaseHash.startsWith(verHash)));
+  const br = ver.branch || "main";
+  const graphRow = graphLayout ? graphLayout.rows[absIdx] : null;
+  const colorLane = graphRow ? graphRow.nodeLane : Math.max(0, branches.indexOf(br));
+  const brColor = BRANCH_COLORS[colorLane % BRANCH_COLORS.length];
+
+  const item = document.createElement("div");
+  item.className = `wfg-history-item ${isBase ? "current-base" : ""}`;
+
+  const graphSvg = graphRow
+    ? `<div class="wfg-graph-rail">${renderGraphRailSvg(graphRow, graphLayout.laneCount, isBase)}</div>`
+    : "";
+
+  const branchTagHtml = branches.length > 1
+    ? `<span class="wfg-branch-tag" style="color:${brColor};border-color:${brColor}55;background:${brColor}18;">${br}</span>`
+    : "";
+
+  const dateStr = ver.date ? new Date(ver.date).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
+  item.innerHTML = `
+    ${graphSvg}
+    <div class="wfg-history-info">
+      <div class="wfg-history-msg" title="${ver.message}">${ver.message || "无说明"}</div>
+      <div class="wfg-history-meta">
+        <span class="hash">#${verHash.slice(0, 7)}</span>
+        ${branchTagHtml}
+        ${isBase ? '<span class="base-tag">当前基底</span>' : ""}
+        <span>${dateStr}</span>
+      </div>
+    </div>
+    <div class="wfg-history-actions">
+      ${isBase ? '<span class="wfg-history-btn" style="cursor: default; opacity: 0.6;">当前</span>' : `<button class="wfg-history-btn load" data-hash="${verHash}">载入</button>`}
+      <button class="wfg-history-btn delete" data-hash="${verHash}" title="删除该版本">🗑️</button>
+    </div>
+  `;
+
+  item.querySelector(".load")?.addEventListener("click", () => restoreVersion(verHash));
+  item.querySelector(".delete")?.addEventListener("click", () => deleteVersion(verHash));
+  return item;
+}
+
 function updateHistoryUI() {
   if (!mountedPanel) return;
   const listEl = mountedPanel.querySelector(".wfg-history-list");
   const paginationEl = mountedPanel.querySelector(".wfg-pagination");
-  if (!listEl || !paginationEl) return;
+  if (!listEl) return;
+  if (paginationEl) paginationEl.style.display = "none";
 
   if (!currentActiveWorkflow) {
     listEl.innerHTML = `<div style="text-align: center; color: #71717a; padding: 14px; font-size: 11px;">从上方工程目录中选择工作流以查看时间线</div>`;
-    paginationEl.style.display = "none";
     return;
   }
 
   if (!historyList || historyList.length === 0) {
     listEl.innerHTML = `<div style="text-align: center; color: #71717a; padding: 14px; font-size: 11px;">暂无保存的历史版本</div>`;
-    paginationEl.style.display = "none";
     return;
   }
 
-  paginationEl.style.display = "flex";
-  const totalPages = Math.ceil(historyList.length / historyPageSize) || 1;
-  if (historyPage > totalPages) historyPage = totalPages;
-  if (historyPage < 1) historyPage = 1;
+  const { branches } = buildBranchGraphMeta(historyList);
+  if (activeBranchFilter !== "ALL" && !branches.includes(activeBranchFilter)) {
+    activeBranchFilter = "ALL";
+  }
 
-  const startIdx = (historyPage - 1) * historyPageSize;
-  const pagedItems = historyList.slice(startIdx, startIdx + historyPageSize);
+  const filteredList = activeBranchFilter === "ALL"
+    ? historyList
+    : historyList.filter((ver) => (ver.branch || "main") === activeBranchFilter);
+
+  const graphLayout = activeBranchFilter === "ALL" ? computeCommitGraphLayout(filteredList) : null;
+  const visibleItems = filteredList.slice(0, historyVisibleCount);
   const activeBaseHash = currentBaseHash || (historyList[0] ? (historyList[0].short_hash || historyList[0].id || historyList[0].hash || "") : "");
 
   listEl.innerHTML = "";
-  pagedItems.forEach((ver) => {
-    const verHash = ver.short_hash || ver.id || ver.hash || "";
-    const isBase = Boolean(verHash && activeBaseHash && (verHash === activeBaseHash || verHash.startsWith(activeBaseHash) || activeBaseHash.startsWith(verHash)));
-    const item = document.createElement("div");
-    item.className = `wfg-history-item ${isBase ? "current-base" : ""}`;
 
-    const dateStr = ver.date ? new Date(ver.date).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
-    item.innerHTML = `
-      <div class="wfg-history-info">
-        <div class="wfg-history-msg" title="${ver.message}">${ver.message || "无说明"}</div>
-        <div class="wfg-history-meta">
-          <span class="hash">#${verHash.slice(0, 7)}</span>
-          ${isBase ? '<span class="base-tag">当前基底</span>' : ""}
-          <span>${dateStr}</span>
-        </div>
-      </div>
-      <div class="wfg-history-actions">
-        ${isBase ? '<span class="wfg-history-btn" style="cursor: default; opacity: 0.6;">当前</span>' : `<button class="wfg-history-btn load" data-hash="${verHash}">载入</button>`}
-        <button class="wfg-history-btn delete" data-hash="${verHash}" title="删除该版本">🗑️</button>
-      </div>
+  if (branches.length > 1) {
+    const bar = document.createElement("div");
+    bar.className = "wfg-branch-bar";
+    bar.innerHTML = `
+      <span style="color:#9ca3af;flex-shrink:0;">🌿 分支</span>
+      <select class="wfg-branch-select" title="筛选或切换分支">
+        <option value="ALL" ${activeBranchFilter === "ALL" ? "selected" : ""}>全部分支图谱 (${branches.length})</option>
+        ${branches.map((b) => `<option value="${b}" ${activeBranchFilter === b ? "selected" : ""}>${b}</option>`).join("")}
+      </select>
+      ${activeBranchFilter !== "ALL" ? `<button class="wfg-history-btn load" data-switch-branch="${activeBranchFilter}" title="载入该分支最新版本">切换</button>` : ""}
     `;
-
-    item.querySelector(".load")?.addEventListener("click", () => restoreVersion(verHash));
-    item.querySelector(".delete")?.addEventListener("click", () => deleteVersion(verHash));
-    listEl.appendChild(item);
-  });
-
-  paginationEl.innerHTML = `
-    <button class="wfg-page-btn prev" ${historyPage <= 1 ? "disabled" : ""}>◀ 上一页</button>
-    <span>${historyPage} / ${totalPages} (${historyList.length}条)</span>
-    <button class="wfg-page-btn next" ${historyPage >= totalPages ? "disabled" : ""}>下一页 ▶</button>
-  `;
-
-  paginationEl.querySelector(".prev")?.addEventListener("click", () => {
-    if (historyPage > 1) {
-      historyPage--;
+    bar.querySelector(".wfg-branch-select")?.addEventListener("change", (e) => {
+      activeBranchFilter = e.target.value;
+      historyVisibleCount = historyBatchSize;
       updateHistoryUI();
-    }
+    });
+    bar.querySelector("[data-switch-branch]")?.addEventListener("click", () => {
+      const latestInBranch = historyList.find((v) => (v.branch || "main") === activeBranchFilter);
+      if (latestInBranch) {
+        const h = latestInBranch.short_hash || latestInBranch.id || latestInBranch.hash || "";
+        if (h) restoreVersion(h);
+      }
+    });
+    listEl.appendChild(bar);
+  }
+
+  visibleItems.forEach((ver, idx) => {
+    listEl.appendChild(buildHistoryItemEl(ver, idx, branches, graphLayout, activeBaseHash));
   });
-  paginationEl.querySelector(".next")?.addEventListener("click", () => {
-    if (historyPage < totalPages) {
-      historyPage++;
-      updateHistoryUI();
+
+  const footer = document.createElement("div");
+  footer.style.cssText = "text-align:center;color:#71717a;padding:8px 4px;font-size:10.5px;user-select:none;";
+  const updateFooterText = () => {
+    const shown = Math.min(historyVisibleCount, filteredList.length);
+    if (shown < filteredList.length) {
+      footer.style.cursor = "pointer";
+      footer.textContent = `已显示 ${shown} / ${filteredList.length} 条 · 向下滚动或点击加载更多`;
+    } else {
+      footer.style.cursor = "default";
+      footer.textContent = `已显示全部 ${filteredList.length} 条记录`;
     }
-  });
+  };
+  updateFooterText();
+
+  const loadMore = () => {
+    if (historyVisibleCount >= filteredList.length) return;
+    const prevCount = historyVisibleCount;
+    historyVisibleCount += historyBatchSize;
+    const nextSlice = filteredList.slice(prevCount, historyVisibleCount);
+    nextSlice.forEach((ver, offset) => {
+      listEl.insertBefore(
+        buildHistoryItemEl(ver, prevCount + offset, branches, graphLayout, activeBaseHash),
+        footer
+      );
+    });
+    updateFooterText();
+  };
+
+  footer.onclick = loadMore;
+  listEl.appendChild(footer);
+
+  listEl.onscroll = () => {
+    if (listEl.scrollTop + listEl.clientHeight >= listEl.scrollHeight - 24) {
+      loadMore();
+    }
+  };
 }
 
 // Render Folder Tree DOM

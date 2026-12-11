@@ -55,7 +55,14 @@ class VersionService:
         (folder / "snapshots").mkdir(parents=True, exist_ok=True)
         return folder
 
-    def save_version(self, file_name: str, workflow_json_str: str, message: str) -> Dict[str, Any]:
+    def save_version(
+        self,
+        file_name: str,
+        workflow_json_str: str,
+        message: str,
+        parent_id: Optional[str] = None,
+        branch: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         Save a version snapshot for a specific workflow file (supports nested paths).
         1. Save snapshot to .workflow_versions/<rel_stem>/snapshots/<id>.json
@@ -118,7 +125,7 @@ class VersionService:
         except Exception as e:
             print(f"[VersionService] Warning: failed to write active file {active_file}: {e}")
 
-        # 3. Update index.json
+        # 3. Update index.json with parent_id and branch support
         index_data: List[Dict[str, Any]] = []
         if index_file.exists():
             try:
@@ -127,10 +134,48 @@ class VersionService:
             except Exception:
                 index_data = []
 
+        # Backfill implicit linear parent_id for legacy records that lack it
+        for idx in range(len(index_data)):
+            if "parent_id" not in index_data[idx]:
+                index_data[idx]["parent_id"] = (
+                    (index_data[idx + 1].get("short_hash") or index_data[idx + 1].get("id"))
+                    if idx + 1 < len(index_data)
+                    else None
+                )
+            if "branch" not in index_data[idx] or not index_data[idx].get("branch"):
+                index_data[idx]["branch"] = "main"
+
+        resolved_parent = (parent_id or "").strip() or None
+        if resolved_parent is None and index_data:
+            resolved_parent = index_data[0].get("short_hash") or index_data[0].get("id")
+
+        # Determine branch name: inherit parent's branch unless parent already has a child (fork!)
+        resolved_branch = (branch or "").strip() or None
+        if not resolved_branch:
+            parent_rec = next(
+                (item for item in index_data if (item.get("short_hash") or item.get("id")) == resolved_parent),
+                None,
+            )
+            parent_branch = (parent_rec.get("branch") if parent_rec else None) or "main"
+            has_existing_child = bool(
+                resolved_parent
+                and any(item.get("parent_id") == resolved_parent for item in index_data)
+            )
+            if has_existing_child:
+                existing_branches = {str(item.get("branch") or "main") for item in index_data}
+                seq = 2
+                while f"branch-{seq}" in existing_branches:
+                    seq += 1
+                resolved_branch = f"branch-{seq}"
+            else:
+                resolved_branch = parent_branch
+
         record = {
             "id": short_id,
             "short_hash": short_id,
             "full_hash": short_id,
+            "parent_id": resolved_parent,
+            "branch": resolved_branch,
             "message": message.strip() or "未命名修改",
             "date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "file": norm_rel,
@@ -145,6 +190,8 @@ class VersionService:
         return {
             "success": True,
             "commit_hash": short_id,
+            "parent_id": resolved_parent,
+            "branch": resolved_branch,
             "message": record["message"],
             "file": norm_rel
         }
@@ -485,7 +532,19 @@ class VersionService:
             try:
                 with open(index_file, "r", encoding="utf-8") as f:
                     index_data = json.load(f)
-                index_data = [item for item in index_data if item.get("id") != short_id and item.get("short_hash") != short_id]
+                deleted_rec = next(
+                    (item for item in index_data if item.get("id") == short_id or item.get("short_hash") == short_id),
+                    None,
+                )
+                deleted_parent = deleted_rec.get("parent_id") if deleted_rec else None
+                new_index = []
+                for item in index_data:
+                    if item.get("id") == short_id or item.get("short_hash") == short_id:
+                        continue
+                    if item.get("parent_id") == short_id:
+                        item["parent_id"] = deleted_parent
+                    new_index.append(item)
+                index_data = new_index
                 with open(index_file, "w", encoding="utf-8") as f:
                     json.dump(index_data, f, indent=2, ensure_ascii=False)
             except Exception as e:
